@@ -44,6 +44,7 @@ def train():
         model.train()
         epoch_start = time.perf_counter()
         local_images = 0
+        running_loss = 0.0
 
         with prof_ctx as prof:
             for X, y in tqdm(train_loader):
@@ -58,12 +59,14 @@ def train():
                 optimizer.step()
 
                 local_images += X.size(0)
+                running_loss += loss.item() * X.size(0)
                 if enable_prof:
                     prof.step()
 
         total_images = reduce_images(local_images, dist)
         elapsed = time.perf_counter() - epoch_start
-        train_loss = reduce_loss(loss.item(), dist)
+        avg_local_loss = running_loss / max(local_images, 1)
+        train_loss = reduce_loss(avg_local_loss, dist)
 
         # Reduce and log stats on rank 0
         if rank == 0:
