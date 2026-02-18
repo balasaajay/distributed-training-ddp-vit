@@ -1,175 +1,255 @@
 import os
-from typing import Dict
+import time
+import contextlib
+from typing import Tuple
 
 import torch
-from filelock import FileLock
+import torch.distributed as dist
 from torch import nn
 from torch.utils.data import DataLoader
-from torchvision import datasets, transforms
-from torchvision.transforms import Normalize, ToTensor
-from torchvision.models import VisionTransformer, resnet18
-from tqdm import tqdm
-from torch.nn.parallel import DistributedDataParallel as DDP
-import torch.distributed as dist
 from torch.utils.data.distributed import DistributedSampler
-import torch.multiprocessing as mp
-from torchvision.transforms import RandomCrop, RandomHorizontalFlip, Normalize, ToTensor, RandAugment
-from transformers import get_cosine_schedule_with_warmup
-import time, contextlib
+from torch.nn.parallel import DistributedDataParallel as DDP
+
+from torchvision import datasets, transforms
+from torchvision.transforms import (
+    RandomCrop,
+    RandomHorizontalFlip,
+    Normalize,
+    ToTensor,
+    RandAugment,
+)
+from torchvision.models import VisionTransformer
+
+from tqdm import tqdm
 
 from torch.profiler import (
     profile,
-    record_function,
     ProfilerActivity,
     tensorboard_trace_handler,
 )
 
-# set random seed
+
+# ---------------------------
+# Reproducibility (best-effort; exact determinism in DDP is tricky)
+# ---------------------------
 torch.manual_seed(42)
 torch.cuda.manual_seed(42)
 torch.cuda.manual_seed_all(42)
 
 
-def get_dataloaders(batch_size, dist):
-    # Transform to normalize the input images.
-    train_transform = transforms.Compose([RandAugment(num_ops=2, magnitude=5), RandomCrop(32, padding=4), RandomHorizontalFlip(), ToTensor(), Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010))])
-    test_transform = transforms.Compose([ToTensor(), Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010))])
-    training_dataset = datasets.CIFAR10('./data', train=True, download=True, transform=train_transform)
-    testing_dataset = datasets.CIFAR10('./data', train=False, download=True, transform=test_transform)
-    training_sampler = DistributedSampler(training_dataset, num_replicas=dist.get_world_size(), rank=dist.get_rank())
-    testing_sampler = DistributedSampler(testing_dataset, num_replicas=dist.get_world_size(), rank=dist.get_rank(), shuffle=False)
-    train_loader = DataLoader(training_dataset, batch_size=batch_size, sampler=training_sampler)
-    test_loader = DataLoader(testing_dataset, batch_size=batch_size, sampler=testing_sampler)
+def setup_distributed() -> Tuple[int, int, torch.device]:
+    """Initialize process group and return (rank, world_size, device)."""
+    dist.init_process_group(backend="nccl")
 
-    return train_loader, test_loader
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    torch.cuda.set_device(local_rank)
+    device = torch.device(f"cuda:{local_rank}")
 
-def setup():
-    dist.init_process_group("nccl")
-    # print("Rank:", dist.get_rank(), " Initialized process group")
-    torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    # print("Rank:", dist.get_rank(), " Set CUDA device to:", torch.cuda.current_device())
-    return dist
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    return rank, world_size, device
 
-def should_profile(epoch, rank, world_size):
-    return (epoch % world_size) == rank
 
-def train_func():
+def get_dataloaders(batch_size: int, world_size: int, rank: int) -> Tuple[DataLoader, DataLoader]:
+    train_transform = transforms.Compose(
+        [
+            RandAugment(num_ops=2, magnitude=5),
+            RandomCrop(32, padding=4),
+            RandomHorizontalFlip(),
+            ToTensor(),
+            Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)),
+        ]
+    )
+    test_transform = transforms.Compose(
+        [
+            ToTensor(),
+            Normalize((0.4914, 0.4822, 0.4465), (0.2023, 0.1994, 0.2010)),
+        ]
+    )
+
+    train_ds = datasets.CIFAR10("./data", train=True, download=True, transform=train_transform)
+    val_ds = datasets.CIFAR10("./data", train=False, download=True, transform=test_transform)
+
+    train_sampler = DistributedSampler(train_ds, num_replicas=world_size, rank=rank, shuffle=True, drop_last=False)
+    val_sampler = DistributedSampler(val_ds, num_replicas=world_size, rank=rank, shuffle=False, drop_last=False)
+
+    # You can tune num_workers/pin_memory for speed; kept conservative here
+    train_loader = DataLoader(train_ds, batch_size=batch_size, sampler=train_sampler, num_workers=2, pin_memory=True)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, sampler=val_sampler, num_workers=2, pin_memory=True)
+
+    return train_loader, val_loader
+
+
+def allreduce_sum(x: torch.Tensor) -> torch.Tensor:
+    dist.all_reduce(x, op=dist.ReduceOp.SUM)
+    return x
+
+
+def allreduce_max(x: torch.Tensor) -> torch.Tensor:
+    dist.all_reduce(x, op=dist.ReduceOp.MAX)
+    return x
+
+
+def train():
     lr = 2e-4
     epochs = 2
     batch_size = 128
-    
-    dist = setup()
-    world_size = dist.get_world_size()
-    rank = dist.get_rank()
 
-    # Get data loaders inside the worker training function.
-    train_dataloader, valid_dataloader = get_dataloaders(batch_size=batch_size, dist=dist)
+    rank, world_size, device = setup_distributed()
+
+    train_loader, val_loader = get_dataloaders(batch_size=batch_size, world_size=world_size, rank=rank)
 
     model = VisionTransformer(
-        image_size=32,   # CIFAR-10 image size is 32x32
-        patch_size=4,    # Patch size is 4x4
-        num_layers=10,   # Number of transformer layers
-        num_heads=3,     # Number of attention heads
-        hidden_dim=192,  # Hidden size (can be adjusted)
-        mlp_dim=768,     # MLP dimension (can be adjusted)
-        num_classes=10,   # CIFAR-10 has 10 classes
-        dropout=0.1,      # Dropout rate
-        attention_dropout=0.1, # Attention dropout rate
-    )
+        image_size=32,
+        patch_size=4,
+        num_layers=10,
+        num_heads=3,
+        hidden_dim=192,
+        mlp_dim=768,
+        num_classes=10,
+        dropout=0.1,
+        attention_dropout=0.1,
+    ).to(device)
 
-    # model = resnet18(num_classes=10)
-    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    model.to(device)
-
-    #add ddp for model
-    model = DDP(model, device_ids=[int(os.environ["LOCAL_RANK"])])
+    # Wrap with DDP
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    model = DDP(model, device_ids=[local_rank])
 
     loss_fn = nn.CrossEntropyLoss(label_smoothing=0.05)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.05)
-    # optimizer = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.9, weight_decay=0.05)
 
-    # add LR scheduler
+    # (Optional) scheduler
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.1)
-    # scheduler = get_cosine_schedule_with_warmup(
-    #     optimizer,
-    #     num_warmup_steps=500,
-    #     num_training_steps=epochs * len(train_dataloader)
-    # )
 
-    # Model training loop.
     for epoch in range(epochs):
-        train_dataloader.sampler.set_epoch(epoch)
-        epoch_start = time.perf_counter()
-        local_images = 0
+        # Important for correct shuffling across ranks/epochs
+        train_loader.sampler.set_epoch(epoch)
+
+        # ---------------------------
+        # TRAIN
+        # ---------------------------
         model.train()
-        # enable_profiling = should_profile(epoch, rank, world_size)
+        epoch_start = time.perf_counter()
+
         enable_profiling = False
-        prof_ctx = profile(
-            activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
-            schedule=torch.profiler.schedule(
-                wait=2,
-                warmup=2,
-                active=6,
-                repeat=1
-            ),
-            on_trace_ready=tensorboard_trace_handler(f"./profiler_logs/rank_{rank}_epoch_{epoch}"),
-            record_shapes=True,
-            profile_memory=True,
-            with_stack=True
-        ) if enable_profiling else contextlib.nullcontext()
-        
+        prof_ctx = (
+            profile(
+                activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                schedule=torch.profiler.schedule(wait=2, warmup=2, active=6, repeat=1),
+                on_trace_ready=tensorboard_trace_handler(f"./profiler_logs/rank_{rank}_epoch_{epoch}"),
+                record_shapes=True,
+                profile_memory=True,
+                with_stack=True,
+            )
+            if enable_profiling
+            else contextlib.nullcontext()
+        )
+
+        # Accumulate *per-example* loss across the whole epoch (weighted by batch size)
+        train_loss_sum_local = 0.0
+        train_count_local = 0
+        images_local = 0
+
         with prof_ctx as prof:
-            for X, y in tqdm(train_dataloader, desc=f"Train Epoch {epoch}"):
-                X, y = X.to(device), y.to(device)
-                local_images += X.size(0)
+            for X, y in tqdm(train_loader, desc=f"[Rank {rank}] Train Epoch {epoch}", disable=(rank != 0)):
+                X = X.to(device, non_blocking=True)
+                y = y.to(device, non_blocking=True)
+
+                bs = y.size(0)
+                images_local += bs
+
                 pred = model(X)
                 loss = loss_fn(pred, y)
-                optimizer.zero_grad()
+
+                optimizer.zero_grad(set_to_none=True)
                 loss.backward()
-                # Gradient clipping
+
+                # Gradient clipping (optional)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+
                 optimizer.step()
-                
+
+                # Accumulate epoch stats (use .item() here because it’s a scalar)
+                train_loss_sum_local += loss.item() * bs
+                train_count_local += bs
+
                 if enable_profiling:
                     prof.step()
 
-        # print images/sec
-        elapsed = time.perf_counter() - epoch_start
-        images_tensor = torch.tensor([local_images], device=device)
-        dist.all_reduce(images_tensor, op=dist.ReduceOp.SUM)
-        # collect training loss from all ranks
-        loss_tensor = torch.tensor([loss.item()], device=device)
-        dist.all_reduce(loss_tensor, op=dist.ReduceOp.SUM)
-        training_loss = loss_tensor.item() / world_size
-        if dist.get_rank() == 0:
-            imgs_per_sec = images_tensor.item() / elapsed
-            print(f"Epoch {epoch}: {imgs_per_sec:.1f} images/sec, time taken per epoch: {elapsed:.2f}s, world size: {world_size}")
-        
-            # print training loss
-            print(f"Training loss: {training_loss}")
+        # Scheduler step per-epoch (StepLR expects epoch stepping)
+        scheduler.step()
 
-        # Validation loop  --> test accuracy and loss
+        elapsed_local = time.perf_counter() - epoch_start
+
+        # ---------------------------
+        # Reduce TRAIN metrics
+        # ---------------------------
+        # Global images processed
+        images_tensor = torch.tensor([images_local], device=device, dtype=torch.long)
+        allreduce_sum(images_tensor)
+
+        # Use max elapsed across ranks for conservative / correct global throughput
+        elapsed_tensor = torch.tensor([elapsed_local], device=device, dtype=torch.float32)
+        allreduce_max(elapsed_tensor)
+
+        # True global epoch train loss = (sum loss over all examples) / (sum examples)
+        train_loss_sum_tensor = torch.tensor([train_loss_sum_local], device=device, dtype=torch.float32)
+        train_count_tensor = torch.tensor([train_count_local], device=device, dtype=torch.long)
+        allreduce_sum(train_loss_sum_tensor)
+        allreduce_sum(train_count_tensor)
+
+        global_train_loss = (train_loss_sum_tensor / train_count_tensor.clamp_min(1)).item()
+        global_imgs_per_sec = (images_tensor.float() / elapsed_tensor.clamp_min(1e-6)).item()
+
+        if rank == 0:
+            print(
+                f"Epoch {epoch}: {global_imgs_per_sec:.1f} images/sec | "
+                f"time (max rank): {elapsed_tensor.item():.2f}s | world_size: {world_size}"
+            )
+            print(f"Train loss (global avg): {global_train_loss:.6f}")
+
+        # ---------------------------
+        # VALIDATION
+        # ---------------------------
         model.eval()
-        valid_loss, num_correct, num_total = 0, 0, 0
+        val_loss_sum_local = 0.0
+        val_count_local = 0
+        correct_local = 0
+
         with torch.no_grad():
-            for X, y in tqdm(valid_dataloader, desc=f"Valid Epoch {epoch}"):
-                X, y = X.to(device), y.to(device)
+            for X, y in tqdm(val_loader, desc=f"[Rank {rank}] Val Epoch {epoch}", disable=(rank != 0)):
+                X = X.to(device, non_blocking=True)
+                y = y.to(device, non_blocking=True)
+
+                bs = y.size(0)
                 pred = model(X)
                 loss = loss_fn(pred, y)
 
-                valid_loss += loss.item()
-                num_total += y.shape[0]
-                num_correct += (pred.argmax(1) == y).sum().item()
+                val_loss_sum_local += loss.item() * bs
+                val_count_local += bs
+                correct_local += (pred.argmax(1) == y).sum().item()
 
-        valid_loss /= len(valid_dataloader)
-        accuracy = num_correct / num_total
-         
-        if dist.get_rank() == 0:
-            print({"epoch_num": epoch, "loss": valid_loss, "accuracy": accuracy})
+        # Reduce VAL metrics across ranks
+        val_loss_sum_tensor = torch.tensor([val_loss_sum_local], device=device, dtype=torch.float32)
+        val_count_tensor = torch.tensor([val_count_local], device=device, dtype=torch.long)
+        correct_tensor = torch.tensor([correct_local], device=device, dtype=torch.long)
+
+        allreduce_sum(val_loss_sum_tensor)
+        allreduce_sum(val_count_tensor)
+        allreduce_sum(correct_tensor)
+
+        global_val_loss = (val_loss_sum_tensor / val_count_tensor.clamp_min(1)).item()
+        global_acc = (correct_tensor.float() / val_count_tensor.clamp_min(1)).item()
+
+        if rank == 0:
+            print({"epoch_num": epoch, "val_loss": global_val_loss, "val_accuracy": global_acc})
+
+    # Cleanup
+    dist.destroy_process_group()
 
 
 if __name__ == "__main__":
-    train_func()
+    train()
 
 
 # Notes:
